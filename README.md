@@ -2,17 +2,15 @@
 
 ### Autonomous Software Engineering Workspace
 
-HANDOFF is an AI-powered multi-agent software engineering platform designed to transform software requirements into working applications.
+HANDOFF is an AI-powered multi-agent platform designed to transform software requirements into working applications through coordinated AI agents.
 
-## Vision
-
-HANDOFF uses specialized AI agents to collaborate on:
+## Core Capabilities
 
 - Requirement analysis and task planning
-- Software architecture design
-- Code generation
-- Automated code review
-- Software testing and validation
+- Software architecture generation
+- Automated code generation
+- AI-powered code review
+- Automated testing and validation
 - Documentation generation
 
 ## Technology Stack
@@ -21,16 +19,11 @@ HANDOFF uses specialized AI agents to collaborate on:
 - LangGraph
 - LangChain
 - Ollama
-- FastAPI (planned)
-- React + TypeScript (planned)
+- FastAPI
+- React
+- TypeScript
 
-## Current Development Status
-
-HANDOFF is currently in its early development stage.
-
-The existing foundation contains a LangGraph supervisor architecture with Researcher, Analyst and Writer agents. These components are being adapted into a software engineering workflow.
-
-## Planned Agent Architecture
+## Agent Architecture
 
 1. Supervisor
 2. Planner
@@ -40,12 +33,16 @@ The existing foundation contains a LangGraph supervisor architecture with Resear
 6. Tester
 7. Documenter
 
-## Original Implementation Acknowledgement
+## Development Status
 
-The initial supervisor/subagent implementation was adapted with permission from:
-https://github.com/NickAlvarez20/langgraph-supervisor-agents
+HANDOFF is currently under active development.
 
-HANDOFF is being independently developed and extended with its own application architecture and functionality.
+The initial prototype contains a LangGraph-based multi-agent workflow. It is being extended into an autonomous software engineering workspace.
+
+## Vision
+
+Enable developers to move from software requirements to tested, documented applications through coordinated AI agents.
 
 ---
+
 **HANDOFF — From requirements to working software.**
