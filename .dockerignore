@@ -1,0 +1,42 @@
+# Git / IDE
+.git
+.gitignore
+.vscode
+.idea
+*.swp
+*.swo
+
+# Python
+__pycache__
+*.py[cod]
+*$py.class
+*.so
+.venv
+venv
+env
+ENV
+*.egg-info
+dist
+build
+.mypy_cache
+.pytest_cache
+.coverage
+htmlcov
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Docs / tests / misc
+README.md
+docs/
+tests/
+*.md
+Dockerfile
+docker-compose*.yml
+.dockerignore
+
+# OS
+.DS_Store
+Thumbs.db
