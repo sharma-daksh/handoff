@@ -47,3 +47,12 @@ artifacts/
 htmlcov/
 .pytest_cache/
 .mypy_cache/
+# Generated test projects
+generated_projects/
+# Local backups and dependencies
+backups/
+node_modules/
+
+# Environment files
+.env.*
+!.env.example

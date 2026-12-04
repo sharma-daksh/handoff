@@ -1,0 +1,69 @@
+
+@import url('https://fonts.googleapis.com/css2?family=Azeret+Mono:wght@400;500&family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,600;12..96,700&family=Onest:wght@400;450;500;550;600;650;700&display=swap');
+
+:root {
+  font-family: 'Onest', sans-serif;
+  color: #F4F3F5;
+  background: #101011;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+
+  --black: #101011;
+  --surface: #19181B;
+  --surface-hover: #201D22;
+  --plum: #29132F;
+  --blue: #4B85A8;
+  --white: #F4F3F5;
+  --muted: #929096;
+  --subtle: #66636B;
+  --border: #343238;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  min-width: 320px;
+  min-height: 100%;
+  background: var(--black);
+}
+
+body {
+  min-width: 320px;
+  min-height: 100vh;
+  margin: 0;
+}
+
+body,
+button,
+textarea {
+  font-family: 'Onest', sans-serif;
+}
+
+button,
+textarea {
+  font-size: inherit;
+}
+
+button {
+  color: inherit;
+}
+
+button:focus-visible,
+textarea:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 4px;
+}
+
+::selection {
+  background: #4B85A8;
+  color: #FFFFFF;
+}
+
+#root {
+  min-height: 100vh;
+}

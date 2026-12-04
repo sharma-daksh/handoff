@@ -3,3 +3,11 @@ langchain
 langchain-ollama
 ddgs
 python-dotenv
+pydantic>=2,<3
+
+fastapi
+uvicorn[standard]
+sqlalchemy>=2.0
+pwdlib[argon2]
+PyJWT
+httpx
