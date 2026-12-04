@@ -8,6 +8,8 @@ from dotenv import load_dotenv
 from langchain_ollama import ChatOllama
 from pydantic import BaseModel, Field, ValidationError
 
+from backend.agents.text_utils import normalize_requirement_text
+
 
 load_dotenv()
 
@@ -614,7 +616,9 @@ def parse_plan_response(
 
 def create_plan(requirement: str) -> DevelopmentPlan:
 
-    requirement = requirement.strip()
+    # Normalize pasted-text artifacts (exotic bullets, BOM, CRLF, ...)
+    # once, so every downstream agent sees the same clean requirement.
+    requirement = normalize_requirement_text(requirement).strip()
 
     if not requirement:
         raise ValueError(

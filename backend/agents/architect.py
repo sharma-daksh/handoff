@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, ValidationError
 
 from backend.agents.planner import DevelopmentPlan, llm
+from backend.agents.text_utils import normalize_requirement_text
 
 
 # --------------------------------------------------
@@ -85,7 +86,9 @@ def extract_model_field_contract(plan: DevelopmentPlan) -> dict[str, list[str]]:
     heading/bold markers during copy and paste.
     """
 
-    requirement = getattr(plan, "source_requirement", "") or ""
+    requirement = normalize_requirement_text(
+        getattr(plan, "source_requirement", "") or ""
+    )
     constraints = getattr(plan, "explicit_constraints", []) or []
 
     def normalize_name(value: str) -> str:
@@ -1648,5 +1651,4 @@ FINAL VALIDATION BEFORE RETURNING JSON:
         f"[Architect] Designed "
         f"{len(design.file_structure)} project modules."
     )
-
     return design
