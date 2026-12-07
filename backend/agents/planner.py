@@ -62,6 +62,11 @@ class DevelopmentPlan(BaseModel):
         default_factory=list
     )
 
+    # Operations the generated plan mentioned for an explicitly scoped
+    # entity although the user never asked for them, e.g. "author update".
+    # They are NOT requirements; downstream agents must ignore them.
+    rejected_operations: list[str] = Field(default_factory=list)
+
 
 # --------------------------------------------------
 # 2. LLM INITIALIZATION
@@ -78,9 +83,9 @@ llm = ChatOllama(
     ),
     temperature=0,
     num_predict=1600,
-    num_ctx=4096,
+    num_ctx=int(os.getenv("OLLAMA_NUM_CTX", "12288")),
     client_kwargs={
-        "timeout": 120.0
+        "timeout": float(os.getenv("OLLAMA_TIMEOUT", "300"))
     }
 )
 
@@ -457,8 +462,10 @@ def validate_plan_against_source(
     """
     Ensure explicit user requirements are represented correctly.
 
-    Reject missing operations, invented operations for explicitly
-    scoped entities, and incorrect foreign-key directions.
+    Reject incorrect foreign-key directions. Missing or invented
+    operations are reported and never approved: invented ones are
+    recorded in plan.rejected_operations and the deterministic source
+    constraints stay authoritative.
     """
 
     if not constraints:
@@ -504,6 +511,11 @@ def validate_plan_against_source(
     }
 
     if invented:
+        for entity, operation in sorted(invented):
+            label = f"{entity} {operation}"
+            if label not in plan.rejected_operations:
+                plan.rejected_operations.append(label)
+
         print(
             "[Planner] Generated plan mentioned operations outside "
             "the requested scope. The deterministic source "

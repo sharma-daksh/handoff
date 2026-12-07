@@ -121,12 +121,22 @@ bad_plan = DevelopmentPlan(
     explicit_constraints=constraints
 )
 
-try:
-    validate_plan_against_source(bad_plan, constraints)
-    raise AssertionError("Incorrect plan was accepted.")
-except ValueError as exc:
-    print("PASS: Invented Author operations rejected.")
-    print(exc)
+validate_plan_against_source(bad_plan, constraints)
+
+# Invented operations never become requirements: the source
+# constraints stay authoritative and the invented operations are
+# recorded on the plan.
+assert not any(
+    item.kind == "operation"
+    and item.entity == "author"
+    and item.operation in {"update", "delete"}
+    for item in bad_plan.explicit_constraints
+)
+assert {"author update", "author delete"} <= set(
+    bad_plan.rejected_operations
+)
+assert good_plan.rejected_operations == []
+print("PASS: Invented Author operations recorded, not approved.")
 
 serialized = good_plan.model_dump(mode="json")
 

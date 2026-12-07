@@ -54,7 +54,8 @@ def create_delivery_archive(project_dir: Path) -> Path:
         "venv",
         "__pycache__",
         ".git",
-        "node_modules"
+        "node_modules",
+        ".handoff_rejected"
     }
 
     excluded_names = {
@@ -160,6 +161,7 @@ def run_pipeline(
             )
 
         except Exception as exc:
+            print(f"\n[HANDOFF] Developer error: {exc}")
             project_dir = find_saved_project(
                 root,
                 architecture.project_name

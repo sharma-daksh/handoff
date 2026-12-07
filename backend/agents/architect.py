@@ -1,12 +1,30 @@
 
 import json
+import os
 import re
 from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
-from backend.agents.planner import DevelopmentPlan, llm
-from backend.agents.text_utils import normalize_requirement_text
+from langchain_ollama import ChatOllama
+
+from backend.agents.planner import DevelopmentPlan
+from backend.agents.text_utils import (
+    entity_key,
+    normalize_requirement_text,
+)
+
+# The Architect prompt (plan + requirement + rules) and its JSON answer
+# do not fit the Planner's 4096-token context, so it gets its own
+# model instance. Tune with OLLAMA_ARCHITECT_NUM_CTX / _NUM_PREDICT.
+llm = ChatOllama(
+    base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
+    model=os.getenv("OLLAMA_MODEL", "qwen2.5:3b"),
+    temperature=0,
+    num_predict=int(os.getenv("OLLAMA_ARCHITECT_NUM_PREDICT", "3000")),
+    num_ctx=int(os.getenv("OLLAMA_ARCHITECT_NUM_CTX", "8192")),
+    client_kwargs={"timeout": 240.0},
+)
 
 
 # --------------------------------------------------
@@ -91,17 +109,7 @@ def extract_model_field_contract(plan: DevelopmentPlan) -> dict[str, list[str]]:
     )
     constraints = getattr(plan, "explicit_constraints", []) or []
 
-    def normalize_name(value: str) -> str:
-        key = re.sub(r"[^a-z0-9]", "", str(value).lower())
-        if key.endswith("ies") and len(key) > 3:
-            return key[:-3] + "y"
-        if (
-            key.endswith("s")
-            and not key.endswith(("ss", "us", "is"))
-            and len(key) > 2
-        ):
-            return key[:-1]
-        return key
+    normalize_name = entity_key
 
     # Use deterministic requirement entities as the candidate headings.
     candidate_names: dict[str, str] = {}
@@ -315,6 +323,262 @@ def extract_model_field_contract(plan: DevelopmentPlan) -> dict[str, list[str]]:
 
 
 # --------------------------------------------------
+# 1.5 CONTRACT HELPERS
+# --------------------------------------------------
+
+_METHOD_TO_OPERATION = {
+    "POST": "create",
+    "GET": "read",
+    "PUT": "update",
+    "PATCH": "update",
+    "DELETE": "delete",
+}
+
+_GENERIC_NAME_WORDS = {
+    "rest", "restful", "simple", "basic", "new", "web", "backend", "full"
+}
+
+_PROJECT_NAME_RE = re.compile(
+    r"\b(?:build|create|develop|implement|design|generate)\s+"
+    r"(?:(?:a|an|the)\s+)?"
+    r"(?P<name>[A-Za-z0-9][A-Za-z0-9 \-]{2,60}?)\s+"
+    r"(?:rest(?:ful)?\s+)?"
+    r"(?:api|application|app|system|service|backend|platform)\b",
+    re.IGNORECASE,
+)
+
+
+def derive_project_name(plan, llm_name=None) -> str:
+    """Name the project from the user's requirement, not from the LLM.
+
+    Small local models tend to copy example names; the requirement's own
+    opening sentence ("Build a Library Catalog Management REST API ...") is
+    the most reliable source. Falls back to the Planner's name, then the
+    LLM's, then a neutral default.
+    """
+
+    text = normalize_requirement_text(
+        getattr(plan, "source_requirement", "") or ""
+    ).strip()
+    first_line = text.splitlines()[0] if text else ""
+
+    match = _PROJECT_NAME_RE.search(first_line)
+    if match:
+        name = re.sub(r"\s+", " ", match.group("name")).strip()
+        if name.lower() not in _GENERIC_NAME_WORDS:
+            return name
+
+    for candidate in (getattr(plan, "project_name", ""), llm_name):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+
+    return "Generated Project"
+
+
+def restrict_endpoints_to_requested_operations(endpoints, plan):
+    """Drop endpoints for operations the user did not request.
+
+    For every entity that has explicit operation constraints, an endpoint
+    whose (entity, operation) pair is not among them is removed, for example
+    PUT /authors/{id} when authors may only be created and read. The target
+    entity of an endpoint is its last literal path segment, so
+    GET /authors/{author_id}/books counts as reading books.
+    An endpoint for a resource that has no operation constraint is kept only
+    when the requirement mentions that resource (so a requested /auth/login
+    survives, while an invented /users/me does not).
+    """
+
+    allowed = set()
+    scoped = set()
+
+    for constraint in getattr(plan, "explicit_constraints", []) or []:
+        if isinstance(constraint, dict):
+            kind = constraint.get("kind")
+            entity = constraint.get("entity")
+            operation = constraint.get("operation")
+        else:
+            kind = getattr(constraint, "kind", None)
+            entity = getattr(constraint, "entity", None)
+            operation = getattr(constraint, "operation", None)
+
+        if kind == "operation" and entity and operation:
+            allowed.add((entity_key(entity), operation))
+            scoped.add(entity_key(entity))
+
+    if not allowed:
+        return endpoints
+
+    requirement_words = {
+        entity_key(word)
+        for word in re.findall(
+            r"[A-Za-z0-9]+",
+            normalize_requirement_text(
+                getattr(plan, "source_requirement", "") or ""
+            ),
+        )
+    }
+
+    kept = []
+
+    for endpoint in endpoints:
+        if not isinstance(endpoint, dict):
+            kept.append(endpoint)
+            continue
+
+        method = str(endpoint.get("method", "")).upper()
+        path = str(endpoint.get("path", ""))
+        segments = [
+            segment
+            for segment in path.split("/")
+            if segment
+            and not (segment.startswith("{") and segment.endswith("}"))
+        ]
+
+        operation = _METHOD_TO_OPERATION.get(method)
+
+        if not segments or operation is None:
+            kept.append(endpoint)
+            continue
+
+        key = entity_key(segments[-1])
+
+        if key in scoped:
+            if (key, operation) not in allowed:
+                print(
+                    "[Architect] Removing endpoint outside the requested "
+                    f"operations: {method} {path}"
+                )
+                continue
+        elif requirement_words and not any(
+            entity_key(word) in requirement_words
+            for segment in segments
+            for word in re.findall(r"[A-Za-z0-9]+", segment)
+        ):
+            # A resource the user never mentioned (for example /users/me or
+            # /auth/login in a project without authentication) is invented.
+            print(
+                "[Architect] Removing endpoint for a resource that the "
+                f"requirements never mention: {method} {path}"
+            )
+            continue
+
+        kept.append(endpoint)
+
+    return kept
+
+
+# --------------------------------------------------
+# 1.6 EXPLICIT ENDPOINTS AND TASK ORDER
+# --------------------------------------------------
+
+_ENDPOINT_LINE_RE = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+|\d+[.)][ \t]+)?`?"
+    r"(?P<method>GET|POST|PUT|PATCH|DELETE)[ \t]+"
+    r"(?P<path>/[^\s`]*)`?"
+    r"(?:[ \t]*[:\u2014\u2013\-]+[ \t]*(?P<purpose>[^\n]+?))?"
+    r"[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def extract_explicit_endpoints(requirement: str) -> list[dict]:
+    """Return endpoints that the requirement declares one per line.
+
+    Example line: "- POST /authors - create an author". When the user lists
+    their endpoints this way, that list is the API contract.
+    """
+
+    endpoints = []
+    seen = set()
+
+    for match in _ENDPOINT_LINE_RE.finditer(
+        normalize_requirement_text(requirement or "")
+    ):
+        method = match.group("method").upper()
+        path = match.group("path").rstrip(".,;")
+        key = (method, "/" + path.strip("/"))
+
+        if key in seen:
+            continue
+        seen.add(key)
+
+        purpose = (match.group("purpose") or "").strip().rstrip(".")
+        purpose = (
+            purpose[:1].upper() + purpose[1:]
+            if purpose
+            else f"{method} {path}"
+        )
+
+        endpoints.append({
+            "method": method,
+            "path": path,
+            "purpose": purpose,
+            "requires_auth": bool(
+                re.search(
+                    r"\b(?:authenticated|protected|requires?\s+auth)",
+                    match.group(0),
+                    re.IGNORECASE,
+                )
+            ),
+        })
+
+    return endpoints
+
+
+def repair_implementation_order(order, plan):
+    """Keep the LLM's task order when valid, else rebuild it.
+
+    The rebuilt order is a stable topological sort of the Planner's own task
+    dependencies. The strict validation later in parse_architecture_response
+    still runs on the result.
+    """
+
+    tasks = {task.id: task for task in plan.tasks}
+
+    def is_valid(candidate):
+        if (
+            not isinstance(candidate, list)
+            or len(candidate) != len(set(candidate))
+            or set(candidate) != set(tasks)
+        ):
+            return False
+
+        done = set()
+        for task_id in candidate:
+            if not set(tasks[task_id].depends_on) <= done:
+                return False
+            done.add(task_id)
+        return True
+
+    if is_valid(order):
+        return order
+
+    result = []
+    done = set()
+    pending = [task.id for task in plan.tasks]
+
+    while pending:
+        next_id = next(
+            (
+                task_id for task_id in pending
+                if set(tasks[task_id].depends_on) <= done
+            ),
+            None,
+        )
+        if next_id is None:
+            return order  # cyclic dependencies: let validation report it
+        result.append(next_id)
+        done.add(next_id)
+        pending.remove(next_id)
+
+    print(
+        "[Architect] Rebuilt implementation_order from the Planner's "
+        "task dependencies."
+    )
+    return result
+
+
+# --------------------------------------------------
 # 2. RESPONSE PARSING AND VALIDATION
 # --------------------------------------------------
 
@@ -435,22 +699,6 @@ def parse_architecture_response(
 
     model_contract = extract_model_field_contract(plan)
 
-    def entity_key(value):
-        """Normalize entity names for case and singular/plural comparison."""
-        key = re.sub(r"[^a-z0-9]", "", str(value).lower())
-
-        if key.endswith("ies") and len(key) > 3:
-            return key[:-3] + "y"
-
-        if (
-            key.endswith("s")
-            and not key.endswith(("ss", "us", "is"))
-            and len(key) > 2
-        ):
-            return key[:-1]
-
-        return key
-
 
     explicit_entity_keys = set()
 
@@ -491,182 +739,10 @@ def parse_architecture_response(
 
 
 
-    normalized_entity_lookup = {
-        entity.get("name", "").lower(): entity
-        for entity in raw_entities
-        if isinstance(entity, dict)
-    }
-
-    for entity_name, required_fields in model_contract.items():
-
-        entity = normalized_entity_lookup.get(
-            entity_name.lower()
-        )
-
-        if entity is None:
-            print(
-                f"[Architect] Restoring omitted required entity: "
-                f"{entity_name}"
-            )
-
-            entity = {
-                "name": entity_name,
-                "fields": required_fields.copy(),
-                "relationships": []
-            }
-
-            raw_entities.append(entity)
-            normalized_entity_lookup[entity_name.lower()] = entity
-
-        relationships = entity.get("relationships", [])
-
-        # Relationship attributes are not database columns.
-        relationship_names = {
-            relationship.get("name")
-            for relationship in relationships
-            if isinstance(relationship, dict)
-            and relationship.get("name")
-        }
-
-        # Preserve the exact fields from the original requirements.
-        entity["fields"] = [
-            field
-            for field in required_fields
-            if field not in relationship_names
-        ]
-        entity_lookup = {
-            entity["name"]: entity
-            for entity in raw_entities
-            if isinstance(entity, dict) and entity.get("name")
-        }
-    # --------------------------------------------------
-    # 5. INFER FOREIGN KEYS WHERE POSSIBLE
-    # --------------------------------------------------
-
-    def infer_foreign_key(
-        source_entity_name: str,
-        referencing_entity: dict
-    ) -> str | None:
-
-        # Convert CamelCase entity names to snake_case.
-        prefix = re.sub(
-            r"(?<!^)(?=[A-Z])",
-            "_",
-            source_entity_name
-        ).lower()
-
-        candidate = f"{prefix}_id"
-
-        if candidate in referencing_entity.get("fields", []):
-            return candidate
-
-        return None
-
-    for entity in raw_entities:
-
-        if not isinstance(entity, dict):
-            continue
-
-        for relationship in entity.get("relationships", []):
-
-            if not isinstance(relationship, dict):
-                continue
-
-            if (
-                relationship.get("cardinality") == "many-to-one"
-                and not relationship.get("foreign_key")
-            ):
-                relationship["foreign_key"] = infer_foreign_key(
-                    relationship.get("target_entity", ""),
-                    entity
-                )
 
     # --------------------------------------------------
-    # 6. AUTOMATICALLY CREATE MISSING RECIPROCAL RELATIONSHIPS
-    # --------------------------------------------------
-
-    inverse_cardinality = {
-        "one-to-one": "one-to-one",
-        "one-to-many": "many-to-one",
-        "many-to-one": "one-to-many",
-        "many-to-many": "many-to-many"
-    }
-
-    for entity in raw_entities:
-
-        if not isinstance(entity, dict):
-            continue
-
-        source_name = entity.get("name")
-
-        # Use a copy because reciprocal relationships are added
-        # to other entities during iteration.
-        for relationship in list(entity.get("relationships", [])):
-
-            if not isinstance(relationship, dict):
-                continue
-
-            target_name = relationship.get("target_entity")
-            target = entity_lookup.get(target_name)
-
-            if target is None:
-                continue
-
-            relationship_name = relationship.get("name")
-            counterpart_name = relationship.get("back_populates")
-            cardinality = relationship.get("cardinality")
-
-            if not relationship_name or not counterpart_name:
-                continue
-
-            inverse = inverse_cardinality.get(cardinality)
-
-            if inverse is None:
-                continue
-
-            target_relationships = target.setdefault(
-                "relationships",
-                []
-            )
-
-            counterpart = next(
-                (
-                    item
-                    for item in target_relationships
-                    if isinstance(item, dict)
-                    and item.get("name") == counterpart_name
-                ),
-                None
-            )
-
-            # Create the inverse only when it is missing.
-            if counterpart is None:
-
-                inverse_relationship = {
-                    "name": counterpart_name,
-                    "target_entity": source_name,
-                    "cardinality": inverse,
-                    "back_populates": relationship_name
-                }
-
-                # For a generated many-to-one relationship,
-                # infer the foreign key from the target entity.
-                if inverse == "many-to-one":
-                    foreign_key = infer_foreign_key(
-                        source_name,
-                        target
-                    )
-
-                    if foreign_key:
-                        inverse_relationship["foreign_key"] = foreign_key
-
-                target_relationships.append(
-                    inverse_relationship
-                )
-
-
-    # --------------------------------------------------
-    # 5.5 ENFORCE THE ORIGINAL ENTITY AND API CONTRACT
+    # 4.5 ENFORCE THE ORIGINAL ENTITY CONTRACT (runs before any
+    #     foreign-key or reciprocal-relationship inference)
     # --------------------------------------------------
 
     if explicit_entity_keys:
@@ -874,7 +950,43 @@ def parse_architecture_response(
                 )
 
                 if existing is not None:
-                    continue
+                    existing_name = str(existing.get("name") or "")
+                    counterpart = next(
+                        (
+                            relationship
+                            for relationship in target["relationships"]
+                            if relationship.get("name")
+                            == existing.get("back_populates")
+                            and entity_key(
+                                relationship.get("target_entity", "")
+                            ) == entity_key(source["name"])
+                            and relationship.get("back_populates")
+                            == existing_name
+                        ),
+                        None
+                    )
+                    counterpart_name = str(
+                        (counterpart or {}).get("name") or ""
+                    )
+
+                    # A relationship attribute must never share a name with
+                    # a column (for example "author_id"), and both sides
+                    # must agree with each other.
+                    if (
+                        existing_name
+                        and counterpart is not None
+                        and existing_name not in source["fields"]
+                        and counterpart_name not in target["fields"]
+                        and not existing_name.endswith("_id")
+                        and not counterpart_name.endswith("_id")
+                    ):
+                        continue
+
+                    print(
+                        "[Architect] Rebuilding relationship "
+                        f"{source['name']}.{existing_name or '?'}: the "
+                        "generated names are invalid."
+                    )
 
                 source_relationship_name = snake_identifier(target["name"])
                 target_relationship_name = pluralize_identifier(
@@ -919,6 +1031,132 @@ def parse_architecture_response(
             entity["name"]: entity
             for entity in raw_entities
         }
+
+    # --------------------------------------------------
+    # 5. INFER FOREIGN KEYS WHERE POSSIBLE
+    # --------------------------------------------------
+
+    def infer_foreign_key(
+        source_entity_name: str,
+        referencing_entity: dict
+    ) -> str | None:
+
+        # Convert CamelCase entity names to snake_case.
+        prefix = re.sub(
+            r"(?<!^)(?=[A-Z])",
+            "_",
+            source_entity_name
+        ).lower()
+
+        candidate = f"{prefix}_id"
+
+        if candidate in referencing_entity.get("fields", []):
+            return candidate
+
+        return None
+
+    for entity in raw_entities:
+
+        if not isinstance(entity, dict):
+            continue
+
+        for relationship in entity.get("relationships", []):
+
+            if not isinstance(relationship, dict):
+                continue
+
+            if (
+                relationship.get("cardinality") == "many-to-one"
+                and not relationship.get("foreign_key")
+            ):
+                relationship["foreign_key"] = infer_foreign_key(
+                    relationship.get("target_entity", ""),
+                    entity
+                )
+
+    # --------------------------------------------------
+    # 6. AUTOMATICALLY CREATE MISSING RECIPROCAL RELATIONSHIPS
+    # --------------------------------------------------
+
+    inverse_cardinality = {
+        "one-to-one": "one-to-one",
+        "one-to-many": "many-to-one",
+        "many-to-one": "one-to-many",
+        "many-to-many": "many-to-many"
+    }
+
+    for entity in raw_entities:
+
+        if not isinstance(entity, dict):
+            continue
+
+        source_name = entity.get("name")
+
+        # Use a copy because reciprocal relationships are added
+        # to other entities during iteration.
+        for relationship in list(entity.get("relationships", [])):
+
+            if not isinstance(relationship, dict):
+                continue
+
+            target_name = relationship.get("target_entity")
+            target = entity_lookup.get(target_name)
+
+            if target is None:
+                continue
+
+            relationship_name = relationship.get("name")
+            counterpart_name = relationship.get("back_populates")
+            cardinality = relationship.get("cardinality")
+
+            if not relationship_name or not counterpart_name:
+                continue
+
+            inverse = inverse_cardinality.get(cardinality)
+
+            if inverse is None:
+                continue
+
+            target_relationships = target.setdefault(
+                "relationships",
+                []
+            )
+
+            counterpart = next(
+                (
+                    item
+                    for item in target_relationships
+                    if isinstance(item, dict)
+                    and item.get("name") == counterpart_name
+                ),
+                None
+            )
+
+            # Create the inverse only when it is missing.
+            if counterpart is None:
+
+                inverse_relationship = {
+                    "name": counterpart_name,
+                    "target_entity": source_name,
+                    "cardinality": inverse,
+                    "back_populates": relationship_name
+                }
+
+                # For a generated many-to-one relationship,
+                # infer the foreign key from the target entity.
+                if inverse == "many-to-one":
+                    foreign_key = infer_foreign_key(
+                        source_name,
+                        target
+                    )
+
+                    if foreign_key:
+                        inverse_relationship["foreign_key"] = foreign_key
+
+                target_relationships.append(
+                    inverse_relationship
+                )
+
 
     # Detect the explicitly specified User + Note CRUD API.
     source_requirement = (
@@ -985,7 +1223,32 @@ def parse_architecture_response(
             }
         ]
 
-        # --------------------------------------------------
+    # --------------------------------------------------
+    # 6.4 RESTRICT ENDPOINTS TO THE REQUESTED OPERATIONS
+    # --------------------------------------------------
+
+    # The User + Note API has its own fixed endpoint contract above.
+    if not is_notes_api:
+        explicit_endpoints = extract_explicit_endpoints(
+            getattr(plan, "source_requirement", "") or ""
+        )
+
+        if explicit_endpoints:
+            print(
+                "[Architect] Using the "
+                f"{len(explicit_endpoints)} endpoints declared in the "
+                "requirement."
+            )
+            data["api_endpoints"] = explicit_endpoints
+        else:
+            data["api_endpoints"] = (
+                restrict_endpoints_to_requested_operations(
+                    data.get("api_endpoints", []),
+                    plan
+                )
+            )
+
+    # --------------------------------------------------
     # 6.5 NORMALIZE RELATIONSHIP CARDINALITY FROM FOREIGN KEYS
     # --------------------------------------------------
 
@@ -1041,36 +1304,17 @@ def parse_architecture_response(
     # 7. STRICT PYDANTIC VALIDATION
     # --------------------------------------------------
 
+    data["implementation_order"] = repair_implementation_order(
+        data.get("implementation_order"),
+        plan
+    )
+
+    data["project_name"] = derive_project_name(
+        plan,
+        data.get("project_name")
+    )
+
     design = ArchitectureDesign.model_validate(data)
-    # Final entity-contract enforcement before relationship validation.
-    if explicit_entity_keys:
-
-        design.database_entities = [
-            entity
-            for entity in design.database_entities
-            if entity_key(entity.name) in explicit_entity_keys
-        ]
-
-        for entity in design.database_entities:
-            entity.relationships = [
-                relationship
-                for relationship in entity.relationships
-                if entity_key(relationship.target_entity)
-                in explicit_entity_keys
-            ]
-
-        actual_entities = {
-            entity_key(entity.name)
-            for entity in design.database_entities
-        }
-
-        missing_entities = explicit_entity_keys - actual_entities
-
-        if missing_entities:
-            raise ValueError(
-                "Final architecture is missing required entities: "
-                f"{sorted(missing_entities)}"
-            )
 
     # --------------------------------------------------
     # 8. VALIDATE DATABASE ENTITIES
@@ -1291,7 +1535,15 @@ def design_architecture(
 
     print("\n[Architect] Designing software architecture...")
 
-    plan_json = plan.model_dump_json(indent=2)
+    # The requirement and constraints are sent separately below; leaving
+    # them out of the plan JSON avoids sending the requirement twice.
+    plan_json = json.dumps(
+        plan.model_dump(
+            mode="json",
+            exclude={"source_requirement", "explicit_constraints"}
+        ),
+        separators=(",", ":")
+    )
     source_requirement = plan.source_requirement
 
     task_ids = json.dumps(
@@ -1457,12 +1709,15 @@ API ARCHITECTURE RULES:
 9. Avoid duplicate method and path combinations.
 10. Include appropriate public and protected endpoints
     based on the actual requirements.
-11. Every relationship MUST follow this exact schema:
+11. Every relationship MUST follow this exact schema
+    (values in angle brackets are placeholders: replace them with the
+    real names from the user's requirements):
 {
-  "name": "notes",
-  "target_entity": "Note",
-  "cardinality": "one-to-many",
-  "back_populates": "user"
+  "name": "<attribute name on this entity>",
+  "target_entity": "<name of the related entity>",
+  "cardinality": "one-to-many | many-to-one | one-to-one | many-to-many",
+  "foreign_key": "<foreign-key column; only on the many-to-one side>",
+  "back_populates": "<attribute name on the related entity>"
 }
 12. Use ONLY these relationship field names:
     - name
@@ -1471,22 +1726,24 @@ API ARCHITECTURE RULES:
     - foreign_key (when applicable)
     - back_populates
 13. Never use alternative keys such as "entity" or "type".
-14. Example bidirectional relationship:
-User:
+14. A one-to-many relationship has two sides. Using placeholders:
+Parent entity <Parent>:
 {
-  "name": "notes",
-  "target_entity": "Note",
+  "name": "<children>",
+  "target_entity": "<Child>",
   "cardinality": "one-to-many",
-  "back_populates": "user"
+  "back_populates": "<parent>"
 }
-Note:
+Child entity <Child> (it owns the foreign-key column <parent>_id, which
+must also be listed in its fields):
 {
-  "name": "user",
-  "target_entity": "User",
+  "name": "<parent>",
+  "target_entity": "<Parent>",
   "cardinality": "many-to-one",
-  "foreign_key": "user_id",
-  "back_populates": "notes"
+  "foreign_key": "<parent>_id",
+  "back_populates": "<children>"
 }
+Replace every placeholder with real names from the user's requirements.
 15. Ensure both sides have matching back_populates values.
 16. Generate endpoints only for operations explicitly requested
     by the user or required by the development plan.
@@ -1540,7 +1797,7 @@ Return ONLY valid JSON.
 Use this structure:
 
 {
-  "project_name": "Project name",
+  "project_name": "Short name taken from the user's requirements",
   "architecture_summary": "Architecture description",
   "technology_stack": [
     "Python",
@@ -1581,10 +1838,9 @@ Use this structure:
   ],
   "database_entities": [
     {
-      "name": "ExampleEntity",
+      "name": "<EntityName from the requirements>",
       "fields": [
-        "id",
-        "name"
+        "<field name from the requirements>"
       ],
       "relationships": []
     }
@@ -1592,8 +1848,8 @@ Use this structure:
   "api_endpoints": [
     {
       "method": "GET",
-      "path": "/example-resources",
-      "purpose": "Example endpoint; replace with an actual requested operation",
+      "path": "/<resource-from-the-requirements>",
+      "purpose": "<what this requested operation does>",
       "requires_auth": false
     }
   ],

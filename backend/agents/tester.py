@@ -220,6 +220,41 @@ def _generate_functional_test_suite(root, plan, architecture, state):
     if not architecture.get("api_endpoints"):
         raise RuntimeError("Architecture contains no API endpoints.")
 
+    # Deterministic tests from the approved endpoints and the generated
+    # schemas/models; the model is only the fallback.
+    try:
+        from backend.agents.tests_builder import (
+            HARNESS,
+            build_deterministic_api_tests
+        )
+
+        deterministic = build_deterministic_api_tests(
+            root,
+            architecture
+        )
+    except Exception as exc:
+        print(
+            "[Tester] Deterministic test generation unavailable: "
+            f"{exc}"
+        )
+        deterministic = None
+
+    if deterministic:
+        methods_source, method_count = deterministic
+        final_source = HARNESS + methods_source
+
+        ast.parse(final_source, filename=str(test_file))
+
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text(final_source, encoding="utf-8")
+
+        print(
+            f"[Tester] Created {test_file.relative_to(root)} "
+            f"with {method_count} deterministic test methods."
+        )
+
+        return True, method_count
+
     from backend.agents.planner import llm
 
     specification = {

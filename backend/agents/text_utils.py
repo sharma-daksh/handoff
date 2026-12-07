@@ -61,3 +61,26 @@ def normalize_requirement_text(text: str | None) -> str:
     text = _TRAILING_SPACE_RE.sub("", text)
 
     return text
+
+
+def entity_key(value) -> str:
+    """Canonical key for comparing entity names.
+
+    Case, punctuation and simple singular/plural differences are ignored, so
+    "Author", "authors" and "AUTHOR" all map to "author". This is the single
+    normalization used by the Architect for every entity comparison.
+    """
+
+    key = re.sub(r"[^a-z0-9]", "", str(value).lower())
+
+    if key.endswith("ies") and len(key) > 3:
+        return key[:-3] + "y"
+
+    if (
+        key.endswith("s")
+        and not key.endswith(("ss", "us", "is"))
+        and len(key) > 2
+    ):
+        return key[:-1]
+
+    return key

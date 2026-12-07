@@ -1,5 +1,6 @@
 import ast
 import json
+import os
 import re
 from pathlib import Path, PurePosixPath
 
@@ -146,6 +147,27 @@ FILE_CONTRACTS = {
     - Raise a domain-specific exception defined in this module.
     - Never silently omit a requested database operation.
 
+    UNIQUENESS PATTERN (mandatory whenever the specification requires
+    unique values such as an ISBN or e-mail; adapt the names to the
+    actual entities, use self.db inside CRUD classes or db in functions):
+
+    from sqlalchemy.exc import IntegrityError
+
+    class DuplicateValueError(Exception):
+        pass
+
+    The exception class is defined once, at module level, in this
+    module. Every create or update method that writes a unique value
+    uses exactly this structure:
+
+        try:
+            self.db.add(db_obj)
+            self.db.commit()
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise DuplicateValueError("Value already exists") from exc
+        self.db.refresh(db_obj)
+
     INTERFACE RULES:
     - Function names and parameters must match the operations
       called by routes.py.
@@ -242,11 +264,15 @@ def get_developer_llm(file_path: str):
         2000
     )
 
-    return llm.model_copy(
-        update={
-            "num_predict": output_budget
-        }
-    )
+    overrides = {"num_predict": output_budget}
+
+    # Optional stronger model for code generation only.
+    developer_model = os.getenv("OLLAMA_DEVELOPER_MODEL")
+
+    if developer_model:
+        overrides["model"] = developer_model
+
+    return llm.model_copy(update=overrides)
 
 # --------------------------------------------------
 # 2. SAFE FILE PATH VALIDATION
@@ -1490,6 +1516,135 @@ def validate_generated_models(content: str, architecture):
 # 4. GENERATE ONE FILE WITH SHARED CONTEXT
 # --------------------------------------------------
 
+_ALLOWED_PARAMETER_DEFAULT_CALLS = {
+    "Depends", "Query", "Path", "Body", "Header", "Cookie", "Form", "File",
+    "Security",
+}
+
+
+def route_completeness_violations(tree, architecture) -> list[str]:
+    """Check routes.py against the approved endpoints.
+
+    Parameter names inside braces are ignored, so /books/{id} matches
+    /books/{book_id}. An APIRouter(prefix="/x") prefix is honoured.
+    """
+
+    violations = []
+
+    def normalize(path: str) -> str:
+        path = re.sub(r"\{[^}]*\}", "{}", str(path))
+        return "/" + path.strip("/") if path.strip("/") else "/"
+
+    # Prefix of the router, if any.
+    prefix = ""
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "APIRouter"
+        ):
+            for keyword in node.keywords:
+                if (
+                    keyword.arg == "prefix"
+                    and isinstance(keyword.value, ast.Constant)
+                    and isinstance(keyword.value.value, str)
+                ):
+                    prefix = keyword.value.value
+
+    declared = set()
+
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+
+        is_route = False
+
+        for decorator in node.decorator_list:
+            if (
+                isinstance(decorator, ast.Call)
+                and isinstance(decorator.func, ast.Attribute)
+                and decorator.func.attr.upper()
+                in {"GET", "POST", "PUT", "PATCH", "DELETE"}
+                and decorator.args
+                and isinstance(decorator.args[0], ast.Constant)
+                and isinstance(decorator.args[0].value, str)
+            ):
+                is_route = True
+                declared.add((
+                    decorator.func.attr.upper(),
+                    normalize(prefix + decorator.args[0].value),
+                ))
+
+        if not is_route:
+            continue
+
+        # A call as default value runs at import time and usually crashes
+        # (for example schemas.AuthorCreate() without its required fields).
+        arguments = node.args
+        defaults = list(arguments.defaults) + [
+            item for item in arguments.kw_defaults if item is not None
+        ]
+
+        for default in defaults:
+            if not isinstance(default, ast.Call):
+                continue
+
+            func = default.func
+            call_name = (
+                func.id if isinstance(func, ast.Name)
+                else func.attr if isinstance(func, ast.Attribute)
+                else ""
+            )
+
+            if call_name not in _ALLOWED_PARAMETER_DEFAULT_CALLS:
+                violations.append(
+                    f"Route handler {node.name}() uses a call "
+                    f"({call_name or 'expression'}(...)) as a parameter "
+                    "default. Declare request bodies as plain annotated "
+                    "parameters, for example payload: schemas.XCreate, "
+                    "and use Depends(...) only for dependencies."
+                )
+
+    endpoints = getattr(architecture, "api_endpoints", None) or []
+    expected = {}
+
+    for endpoint in endpoints:
+        if isinstance(endpoint, dict):
+            method = str(endpoint.get("method", "")).upper()
+            path = str(endpoint.get("path", ""))
+        else:
+            method = str(getattr(endpoint, "method", "")).upper()
+            path = str(getattr(endpoint, "path", ""))
+
+        if method and path:
+            expected[(method, normalize(path))] = f"{method} {path}"
+
+    if expected:
+        missing = [
+            label for key, label in expected.items() if key not in declared
+        ]
+        extra = sorted(
+            f"{method} {path}"
+            for method, path in declared - set(expected)
+        )
+
+        if missing:
+            violations.append(
+                "routes.py is incomplete. Missing approved endpoints: "
+                + ", ".join(missing)
+                + ". Implement every approved endpoint."
+            )
+
+        if extra:
+            violations.append(
+                "routes.py declares endpoints that were not approved: "
+                + ", ".join(extra)
+                + ". Remove them."
+            )
+
+    return violations
+
+
 def validate_file_responsibility(
     content: str,
     file_path: str,
@@ -1952,6 +2107,10 @@ def validate_file_responsibility(
                     "Use functions or service classes from app.crud."
                 )
                 break
+
+        violations.extend(
+            route_completeness_violations(tree, architecture)
+        )
 
         # Require an APIRouter.
         if not has_assignment("router", "APIRouter"):
@@ -3193,6 +3352,163 @@ def normalize_generated_file(
     return content
 
 
+def _crud_singular(word: str) -> str:
+    word = re.sub(r"[^A-Za-z0-9]+", "_", str(word)).strip("_").lower()
+
+    if word.endswith("ies") and len(word) > 3:
+        return word[:-3] + "y"
+
+    if (
+        word.endswith("s")
+        and not word.endswith(("ss", "us", "is"))
+        and len(word) > 2
+    ):
+        return word[:-1]
+
+    return word
+
+
+def _crud_plural(singular: str) -> str:
+    if singular.endswith("y") and len(singular) > 1:
+        return singular[:-1] + "ies"
+
+    if singular.endswith("s"):
+        return singular
+
+    return singular + "s"
+
+
+def build_required_crud_methods(architecture, file_path: str) -> str:
+    """List the exact CRUD method names that the API endpoints require.
+
+    routes.py is generated after crud.py, so without this the model invents
+    its own names (read_book) and operations nobody asked for (author
+    update/delete), and may miss nested operations such as listing the
+    books of one author.
+    """
+
+    if file_path != "app/crud.py":
+        return ""
+
+    endpoints = getattr(architecture, "api_endpoints", None) or []
+    names = []
+
+    for endpoint in endpoints:
+        if isinstance(endpoint, dict):
+            method = str(endpoint.get("method", "")).upper()
+            path = str(endpoint.get("path", ""))
+        else:
+            method = str(getattr(endpoint, "method", "")).upper()
+            path = str(getattr(endpoint, "path", ""))
+
+        segments = [part for part in path.strip("/").split("/") if part]
+        literal = [
+            part for part in segments
+            if not (part.startswith("{") and part.endswith("}"))
+        ]
+
+        if not literal:
+            continue
+
+        has_id = segments[-1].startswith("{")
+        entity = _crud_singular(literal[-1])
+        parent = _crud_singular(literal[-2]) if len(literal) > 1 else None
+
+        if method == "POST":
+            name = f"create_{entity}"
+        elif method == "GET" and has_id:
+            name = f"get_{entity}"
+        elif method == "GET" and parent:
+            name = f"list_{_crud_plural(entity)}_by_{parent}"
+        elif method == "GET":
+            name = f"list_{_crud_plural(entity)}"
+        elif method in {"PUT", "PATCH"}:
+            name = f"update_{entity}"
+        elif method == "DELETE":
+            name = f"delete_{entity}"
+        else:
+            continue
+
+        if name not in names:
+            names.append(name)
+
+    if not names:
+        return ""
+
+    listing = "\n".join(f"    - {name}" for name in names)
+
+    return (
+        "\n\n    REQUIRED CRUD METHODS (derived from the approved API "
+        "endpoints):\n"
+        "    Define exactly these methods, each in the CRUD class of the "
+        "entity it\n"
+        "    belongs to, using these exact names:\n"
+        f"{listing}\n"
+        "    - Do not rename them (never read_*, fetch_* or retrieve_*).\n"
+        "    - Do not implement any operation that is not listed, for "
+        "example no\n"
+        "      update or delete for an entity unless it is listed.\n"
+        "    - Every create_* and update_* method of an entity that has a "
+        "unique\n"
+        "      column must use the uniqueness pattern shown above.\n"
+    )
+
+
+def build_routes_conflict_pattern(project_dir, file_path: str) -> str:
+    """Tell routes.py which crud exception means "duplicate value" (HTTP 409).
+
+    The exception class is generated by the model, so its name is read from
+    the real crud.py instead of being guessed.
+    """
+
+    if file_path != "app/routes.py" or project_dir is None:
+        return ""
+
+    crud_path = Path(project_dir) / "app" / "crud.py"
+
+    try:
+        tree = ast.parse(crud_path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return ""
+
+    names = [
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.ClassDef)
+        and (
+            "Error" in node.name
+            or "Exception" in node.name
+            or "Duplicate" in node.name
+        )
+    ]
+
+    if not names:
+        return ""
+
+    name = next((n for n in names if "Duplicate" in n), names[0])
+
+    return (
+        "\n\n    DUPLICATE VALUE HANDLING (mandatory: crud.py defines "
+        f"{name}):\n"
+        "    Every route that creates or updates data with a unique column "
+        "must\n"
+        "    translate that exception into HTTP 409, using this structure "
+        "with the\n"
+        "    real service variable and method of the route:\n"
+        "\n"
+        "        try:\n"
+        "            return service.create_item(payload)\n"
+        f"        except crud.{name} as exc:\n"
+        "            raise HTTPException(\n"
+        "                status_code=status.HTTP_409_CONFLICT,\n"
+        "                detail=str(exc),\n"
+        "            ) from exc\n"
+        "\n"
+        "    Missing records are returned as HTTP 404 "
+        "(status.HTTP_404_NOT_FOUND).\n"
+    )
+
+
 def generate_file(
     plan: DevelopmentPlan,
     architecture: ArchitectureDesign,
@@ -3245,6 +3561,48 @@ def generate_file(
             "app.include_router(router)",
             ""
         ])
+
+    # --------------------------------------------------
+    # DETERMINISTIC CRUD WHEN THE PROJECT CAN BE MAPPED
+    # --------------------------------------------------
+
+    if file_path == "app/crud.py" and project_dir is not None:
+        from backend.agents.crud_builder import build_deterministic_crud
+
+        deterministic_crud = build_deterministic_crud(
+            architecture,
+            project_dir
+        )
+
+        if deterministic_crud:
+            print(
+                "[Developer] Creating crud.py from the approved "
+                "endpoints, models.py and schemas.py."
+            )
+
+            return deterministic_crud
+
+    # --------------------------------------------------
+    # DETERMINISTIC ROUTES WHEN THE PROJECT CAN BE MAPPED
+    # --------------------------------------------------
+
+    if file_path == "app/routes.py" and project_dir is not None:
+        from backend.agents.routes_builder import (
+            build_deterministic_routes
+        )
+
+        deterministic_routes = build_deterministic_routes(
+            architecture,
+            project_dir
+        )
+
+        if deterministic_routes:
+            print(
+                "[Developer] Creating routes.py from the approved "
+                "endpoints and the generated crud.py."
+            )
+
+            return deterministic_routes
 
     # --------------------------------------------------
     # FILE CONTRACT
@@ -3316,6 +3674,8 @@ Do not add explanations or Markdown code fences.
             architecture,
             file_path
         )
+        + build_required_crud_methods(architecture, file_path)
+        + build_routes_conflict_pattern(project_dir, file_path)
     ).replace(
         "__PATH__",
         file_path
@@ -3712,6 +4072,7 @@ def _continue_project_generation(
             for attempt in range(1, max_attempts + 1):
 
                 previous_error = entry.get("error")
+                content = None
 
                 entry["status"] = "running"
                 entry["attempts"] = entry.get("attempts", 0) + 1
@@ -3779,6 +4140,25 @@ def _continue_project_generation(
                 except Exception as exc:
                     entry["status"] = "failed"
                     entry["error"] = str(exc)
+
+                    # Keep what the model produced so a rejection can be
+                    # diagnosed (non-.py names: never treated as code).
+                    if content:
+                        try:
+                            rejected_dir = project_dir / ".handoff_rejected"
+                            rejected_dir.mkdir(exist_ok=True)
+                            stem = normalized.replace("/", "_")
+                            number = entry.get("attempts", 0)
+                            (
+                                rejected_dir
+                                / f"{stem}.attempt{number}.rejected"
+                            ).write_text(str(content), encoding="utf-8")
+                            (
+                                rejected_dir
+                                / f"{stem}.attempt{number}.error.txt"
+                            ).write_text(str(exc), encoding="utf-8")
+                        except OSError:
+                            pass
 
                     save_project_state(project_dir, state)
 
