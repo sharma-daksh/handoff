@@ -6,10 +6,17 @@ from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from backend.agents.pipeline import run_pipeline
+from backend.agents.requirement_guard import (
+    MAX_LENGTH,
+    MIN_LENGTH,
+    RULES,
+    TEMPLATE,
+    check_requirement,
+)
 
 
 # --------------------------------------------------
@@ -65,7 +72,7 @@ jobs_lock = Lock()
 
 class ProjectRequest(BaseModel):
     requirement: str = Field(
-        min_length=20,
+        min_length=1,
         max_length=20000,
     )
 
@@ -174,11 +181,46 @@ def health():
 
 
 # --------------------------------------------------
+# REQUIREMENT CHECK AND TEMPLATE
+# --------------------------------------------------
+
+class RequirementCheckRequest(BaseModel):
+    requirement: str = Field(default="", max_length=50000)
+
+
+@app.get("/api/requirements/template")
+def requirement_template():
+    return {
+        "template": TEMPLATE,
+        "rules": RULES,
+        "min_length": MIN_LENGTH,
+        "max_length": MAX_LENGTH,
+    }
+
+
+@app.post("/api/requirements/check")
+def requirement_check(request: RequirementCheckRequest):
+    return check_requirement(request.requirement)
+
+
+# --------------------------------------------------
 # CREATE PROJECT
 # --------------------------------------------------
 
 @app.post("/api/projects", status_code=202)
 def create_project(request: ProjectRequest):
+    check = check_requirement(request.requirement)
+
+    if check["verdict"] == "rejected":
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": " ".join(check["problems"]),
+                "problems": check["problems"],
+                "template": TEMPLATE,
+            },
+        )
+
     with jobs_lock:
         active = any(
             job["status"] in {"queued", "running"}
@@ -199,6 +241,7 @@ def create_project(request: ProjectRequest):
             "stage": "queued",
             "progress": 0,
             "requirement": request.requirement,
+            "warnings": check["warnings"],
             "logs": [{
                 "stage": "queued",
                 "message": "Project added to the execution queue.",
@@ -210,6 +253,13 @@ def create_project(request: ProjectRequest):
             "started_at": None,
             "finished_at": None,
         }
+
+        for warning in check["warnings"]:
+            jobs[job_id]["logs"].append({
+                "stage": "queued",
+                "message": f"Warning: {warning}",
+                "time": datetime.now(timezone.utc).isoformat(),
+            })
 
     try:
         executor.submit(
@@ -231,6 +281,7 @@ def create_project(request: ProjectRequest):
     return {
         "job_id": job_id,
         "status": "queued",
+        "warnings": check["warnings"],
     }
 
 

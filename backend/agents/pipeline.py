@@ -8,6 +8,7 @@ from backend.agents.planner import create_plan
 from backend.agents.architect import design_architecture
 from backend.agents.developer import generate_project, resume_project
 from backend.agents.review_repair import review_and_repair
+from backend.agents.requirement_guard import check_requirement
 
 
 def serialize_report(report):
@@ -122,6 +123,16 @@ def run_pipeline(
 
     if max_repair_rounds < 0:
         raise ValueError("max_repair_rounds cannot be negative.")
+
+    check = check_requirement(requirement)
+
+    if check["verdict"] == "rejected":
+        raise ValueError(
+            "Requirement not accepted: " + " ".join(check["problems"])
+        )
+
+    for warning in check["warnings"]:
+        print(f"[HANDOFF] Requirement warning: {warning}")
 
     root = Path(output_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
